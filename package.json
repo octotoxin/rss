@@ -1,0 +1,13 @@
+{
+  "name": "chronicle-rss",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Chronicle — a fully client-side, Material 3 Expressive RSS reader (static site).",
+  "scripts": {
+    "start": "python3 -m http.server 8080 --bind 0.0.0.0",
+    "test": "node tests/chronicle.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^24.0.0"
+  }
+}

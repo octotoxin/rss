@@ -1,62 +1,129 @@
-const CACHE_NAME = 'chronicle-rss-v3';
+/* Chronicle service worker.
+ *
+ * Strategy:
+ *  - App shell (same-origin):  network-first, cache fallback → fresh pages,
+ *    but the app still opens when offline.
+ *  - CDN assets (fonts, Tailwind, article images): stale-while-revalidate →
+ *    instant loads + a cached copy so offline mode isn't unstyled.
+ *  - RSS/proxy APIs: never cached → article data must always be fresh.
+ */
+const SHELL_CACHE = 'chronicle-shell-v4';
+const RUNTIME_CACHE = 'chronicle-runtime-v4';
 
-// Core local application assets to cache for offline load
-const ASSETS_TO_CACHE = [
+const APP_SHELL = [
   './',
   './index.html',
-  './manifest.json',
-  './sw.js'
+  './manifest.json'
 ];
 
-// Install Event: Cache local assets and skip waiting state immediately
+// Hosts whose responses are dynamic data — always bypass the cache.
+const NEVER_CACHE_HOSTS = new Set([
+  'api.rss2json.com',
+  'corsproxy.io',
+  'api.allorigins.win',
+  'api.codetabs.com'
+]);
+
+const MAX_RUNTIME_ENTRIES = 120;
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS_TO_CACHE);
-    }).then(() => self.skipWaiting())
+    caches.open(SHELL_CACHE)
+      .then((cache) => cache.addAll(APP_SHELL))
+      .then(() => self.skipWaiting())
   );
 });
 
-// Activate Event: Clear out older caching versions and claim clients instantly
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            return caches.delete(key);
-          }
-        })
-      );
-    }).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys
+          .filter((key) => key !== SHELL_CACHE && key !== RUNTIME_CACHE)
+          .map((key) => caches.delete(key))
+      ))
+      .then(() => self.clients.claim())
   );
 });
 
-// Fetch Event: Implement Network-First with Cache Fallback for local assets
-self.addEventListener('fetch', (event) => {
-  const requestUrl = new URL(event.request.url);
+function isCacheable(response) {
+  // 200s and opaque responses (e.g. no-cors <script>/<link> fetches) are both
+  // fine to store; opaque responses report status 0.
+  return Boolean(response) && (response.ok || response.type === 'opaque');
+}
 
-  // 1. Bypass Service Worker cache completely for external dynamic RSS feeds & JSON converter APIs
-  if (!requestUrl.origin.includes(self.location.hostname)) {
-    return; // Network-Only (Let browser handle it normally)
+async function putInCache(cacheName, request, response) {
+  try {
+    const cache = await caches.open(cacheName);
+    await cache.put(request, response);
+  } catch (err) {
+    /* put() can reject for partial/opaque bodies — never fatal */
+  }
+}
+
+async function trimCache(cacheName, maxEntries) {
+  try {
+    const cache = await caches.open(cacheName);
+    const keys = await cache.keys();
+    while (keys.length > maxEntries) {
+      await cache.delete(keys[0]);
+      keys.shift();
+    }
+  } catch (err) { /* best effort */ }
+}
+
+async function networkFirst(request) {
+  try {
+    const fresh = await fetch(request);
+    if (isCacheable(fresh)) {
+      await putInCache(SHELL_CACHE, request, fresh.clone());
+      return fresh;
+    }
+    return fresh;
+  } catch (err) {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    // Offline navigation → serve the app shell so SPA-style links still open.
+    if (request.mode === 'navigate') {
+      const shell = await caches.match('./index.html');
+      if (shell) return shell;
+    }
+    throw err;
+  }
+}
+
+async function staleWhileRevalidate(request) {
+  const cached = await caches.match(request);
+  const network = fetch(request)
+    .then(async (response) => {
+      if (isCacheable(response)) {
+        await putInCache(RUNTIME_CACHE, request, response.clone());
+        trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
+      }
+      return response;
+    })
+    .catch(() => null);
+  // Respond from cache immediately when we have it; refresh in background.
+  return cached || (await network) || Response.error();
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch (err) {
+    return;
   }
 
-  // 2. Network-First strategy for local application assets (index.html, manifest, styles, icons, fonts)
-  event.respondWith(
-    fetch(event.request)
-      .then((networkResponse) => {
-        // Save a clone of the fresh asset into cache
-        if (networkResponse && networkResponse.status === 200) {
-          const responseToCache = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
-        }
-        return networkResponse;
-      })
-      .catch(() => {
-        // Fall back to cache if network is unavailable (offline mode)
-        return caches.match(event.request);
-      })
-  );
+  if (url.origin === self.location.origin) {
+    event.respondWith(networkFirst(request));
+    return;
+  }
+
+  if (NEVER_CACHE_HOSTS.has(url.hostname)) return; // dynamic feed data: network only
+
+  event.respondWith(staleWhileRevalidate(request));
 });
