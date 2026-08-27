@@ -1,0 +1,7 @@
+# Dev-only dependencies (jsdom for the integration test suite)
+node_modules/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
